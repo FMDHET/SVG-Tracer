@@ -1,0 +1,40 @@
+# PyInstaller-Bauanleitung – wird von build.sh aufgerufen.
+import os
+
+root = os.path.abspath(os.path.join(SPECPATH, ".."))
+image_types = ["public.png", "public.jpeg", "public.tiff", "com.microsoft.bmp",
+               "org.webmproject.webp", "com.compuserve.gif"]
+
+a = Analysis(
+    [os.path.join(root, "app", "main.py")],
+    pathex=[os.path.join(root, "app")],
+    hiddenimports=["gui", "worker", "engine", "vector"],
+    excludes=["tkinter", "numpy"],
+)
+pyz = PYZ(a.pure)
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="SVG Tracer",
+          console=False, target_arch=None)
+coll = COLLECT(exe, a.binaries, a.datas, name="SVG Tracer")
+app = BUNDLE(
+    coll,
+    name="SVG Tracer.app",
+    icon=os.path.join(root, "build", "icon.icns"),
+    bundle_identifier="local.svgtracer",
+    version="1.1.0",
+    info_plist={
+        "CFBundleDisplayName": "SVG Tracer",
+        "NSHighResolutionCapable": True,
+        "LSMinimumSystemVersion": "12.0",
+        "CFBundleDocumentTypes": [{
+            "CFBundleTypeName": "SVG-Tracer-Projekt",
+            "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Owner",
+            "CFBundleTypeExtensions": ["svgtrace"],
+        }, {
+            "CFBundleTypeName": "Bild",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": image_types,
+        }],
+    },
+)
