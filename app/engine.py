@@ -1,6 +1,8 @@
 """Bildvorbereitung, Tracing und SVG-Aufbau – ohne GUI, damit es einzeln testbar ist."""
 from __future__ import annotations
 
+import contextlib
+
 import math
 import os
 import re
@@ -133,7 +135,7 @@ _NODE_RE = re.compile(r"[MLCQSTAHVmlcqstahv]")
 _RUN_RE = re.compile(b"\xff+")
 
 
-VERSION = "1.3.0"
+VERSION = "1.5.0"
 
 
 def export_config(params: dict, source: str | None = None, hidden=(), recolor=None) -> dict:
@@ -150,6 +152,51 @@ def export_config(params: dict, source: str | None = None, hidden=(), recolor=No
     }
 
 
+@contextlib.contextmanager
+def atomic(path: str, encoding: str = "utf-8", errors: str = "strict"):
+    """Schreibt eine Textdatei erst vollständig neben das Ziel und ersetzt es dann in einem Schritt.
+    Bricht das Schreiben ab (Platte voll, Absturz), bleibt eine vorhandene Datei unversehrt."""
+    import os
+    import tempfile
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, errors=errors) as fh:
+            yield fh
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.path.exists(path):
+            try:
+                os.chmod(tmp, os.stat(path).st_mode & 0o777)
+            except OSError:
+                pass
+        else:
+            mask = os.umask(0)
+            os.umask(mask)
+            os.chmod(tmp, 0o666 & ~mask)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+SCRATCH_PREFIX = "svgtracer-"
+
+
+def is_scratch(path: str) -> bool:
+    """Ob ein Pfad in einem Zwischenordner der App liegt (der mit dem Dokument gelöscht wird)."""
+    import os
+    import tempfile
+    full = os.path.realpath(os.path.abspath(path))
+    root = os.path.realpath(tempfile.gettempdir())
+    if not full.startswith(root + os.sep):
+        return False
+    return any(part.startswith(SCRATCH_PREFIX) for part in full[len(root):].split(os.sep))
+
+
 def config_path(export_path: str) -> str:
     import os
     return os.path.splitext(export_path)[0] + ".config.json"
@@ -158,7 +205,7 @@ def config_path(export_path: str) -> str:
 def write_config(export_path: str, params: dict, source: str | None = None, hidden=(), recolor=None) -> str:
     import json
     path = config_path(export_path)
-    with open(path, "w", encoding="utf-8") as fh:
+    with atomic(path) as fh:
         json.dump(export_config(params, source, hidden, recolor), fh, indent=2, ensure_ascii=False)
     return path
 
@@ -173,6 +220,239 @@ def load_image(path: str) -> Image.Image:
     return im.convert("RGBA")
 
 
+def check_project(data) -> dict:
+    """Prüft den Aufbau einer `project.json`, bevor irgendetwas davon übernommen wird. Löst
+    ValueError mit einer verständlichen Meldung aus; liefert sonst die Daten unverändert zurück."""
+    def fail(what: str):
+        raise ValueError(f"Die Projektdaten sind ungültig ({what}).")
+
+    def num(v) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+    def index(v) -> bool:
+        try:
+            return int(v) >= 0 and str(int(v)) == str(v).strip()
+        except (TypeError, ValueError):
+            return False
+
+    if not isinstance(data, dict):
+        fail("kein Objekt, sondern " + type(data).__name__)
+    if not isinstance(data.get("image"), str) or not data["image"].strip():
+        fail("der Name des Bildes fehlt")
+    for key in ("source_name", "origin", "untitled", "import_name", "material"):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            fail(f"„{key}“ ist kein Text")
+    for key in ("params", "recolor", "groups", "edits"):
+        if not isinstance(data.get(key, {}), dict):
+            fail(f"„{key}“ ist kein Objekt")
+    for key in ("ops", "hidden", "regions", "layer_order", "locked", "guides", "versions"):
+        if not isinstance(data.get(key, []), list):
+            fail(f"„{key}“ ist keine Liste")
+    for key, value in data.get("params", {}).items():
+        if key in DEFAULTS:
+            want = DEFAULTS[key]
+            ok = (isinstance(value, bool) if isinstance(want, bool) else num(value) if isinstance(want, (int, float))
+                  else isinstance(value, str))
+            if not ok:
+                fail(f"Einstellung „{key}“ hat den falschen Typ")
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in data.get("recolor", {}).items()):
+        fail("„recolor“ enthält etwas anderes als Farben")
+    for key in ("hidden", "layer_order", "locked"):
+        if not all(isinstance(v, str) for v in data.get(key, [])):
+            fail(f"„{key}“ enthält etwas anderes als Farben")
+    for n, op in enumerate(data.get("ops", []), 1):
+        problem = op_problem(op)
+        if problem:
+            fail(f"Schritt {n} der Bildbearbeitung: {problem}")
+    try:
+        if len(normalize_ops(data.get("ops", []))) != len(data.get("ops", [])):
+            raise ValueError
+    except Exception:
+        fail("die Bildbearbeitung („ops“) ist nicht lesbar")
+    e = data.get("edits", {})
+    if not isinstance(e.get("deleted", []), list) or not all(index(i) for i in e.get("deleted", [])):
+        fail("„edits.deleted“")
+    for key in ("moved", "colored", "paths", "ref"):
+        part = e.get(key, {})
+        if not isinstance(part, dict) or not all(index(i) for i in part):
+            fail(f"„edits.{key}“")
+    if not all(isinstance(v, (list, tuple)) and len(v) == 2 and num(v[0]) and num(v[1])
+               for v in e.get("moved", {}).values()):
+        fail("„edits.moved“ enthält keine Verschiebungen")
+    if not all(isinstance(v, str) for v in list(e.get("colored", {}).values()) + list(e.get("paths", {}).values())):
+        fail("„edits.colored“ oder „edits.paths“")
+    if not all(isinstance(v, (list, tuple)) and len(v) == 2 and isinstance(v[1], (list, tuple))
+               and all(num(x) for x in v[1]) for v in e.get("ref", {}).values()):
+        fail("„edits.ref“")
+    added = e.get("added", [])
+    if not isinstance(added, list) or not all(isinstance(t, (list, tuple)) and len(t) in (2, 3)
+                                              and all(isinstance(v, str) for v in t) for t in added):
+        fail("„edits.added“")
+    for region in data.get("regions", []):
+        if not (isinstance(region, (list, tuple)) and len(region) == 2 and isinstance(region[0], (list, tuple))
+                and len(region[0]) == 4 and all(num(v) for v in region[0]) and isinstance(region[1], dict)
+                and all(isinstance(k, str) for k in region[1])):
+            fail("ein lokaler Bereich")
+    if not all(isinstance(k, str) for k in data.get("groups", {})):
+        fail("„groups“")
+    for guide in data.get("guides", []):
+        if not (isinstance(guide, (list, tuple)) and len(guide) == 2 and guide[0] in ("h", "v") and num(guide[1])):
+            fail("eine Hilfslinie")
+    for n, version in enumerate(data.get("versions", []), 1):
+        if not isinstance(version, dict) or not isinstance(version.get("name", ""), str) \
+                or not isinstance(version.get("time", ""), str):
+            fail(f"die gespeicherte Version {n} ist nicht lesbar")
+        try:
+            check_version_state(version.get("state"))
+        except ValueError as exc:
+            label = version.get("name") or str(n)
+            raise ValueError(f"Die gespeicherte Version „{label}“ ist beschädigt. {exc}") from None
+    return data
+
+
+def check_version_state(state) -> dict:
+    """Prüft den Stand einer gespeicherten Version (oder eines Rückgängig-Schritts in JSON-Form)
+    genauso streng wie das Projekt selbst. Löst ValueError aus; liefert sonst den Stand zurück."""
+    if not isinstance(state, dict):
+        raise ValueError("Die Projektdaten sind ungültig (der Stand einer Version fehlt).")
+    for key in ("deleted", "added", "order"):
+        if not isinstance(state.get(key, []), list):
+            raise ValueError(f"Die Projektdaten sind ungültig („{key}“ ist keine Liste).")
+    for key in ("moved", "colored", "paths"):
+        if not isinstance(state.get(key, {}), dict):
+            raise ValueError(f"Die Projektdaten sind ungültig („{key}“ ist kein Objekt).")
+    if not isinstance(state.get("sig", ""), str):
+        raise ValueError("Die Projektdaten sind ungültig („sig“ ist kein Text).")
+    check_project({
+        "image": "image", "params": state.get("params", {}), "ops": state.get("ops", []),
+        "hidden": state.get("hidden", []), "recolor": state.get("recolor", {}),
+        "regions": state.get("regions", []), "layer_order": state.get("order", []),
+        "locked": state.get("locked", []), "groups": state.get("groups", {}),
+        "edits": {"deleted": state.get("deleted", []), "moved": state.get("moved", {}),
+                  "colored": state.get("colored", {}), "paths": state.get("paths", {}),
+                  "added": state.get("added", [])}})
+    return state
+
+
+def check_project_image(data: dict, image: Image.Image) -> None:
+    """Passen die Bearbeitungsschritte des Projekts und aller gespeicherten Versionen zum Bild?"""
+    check_ops_apply(image, data.get("ops", []))
+    for version in data.get("versions", []):
+        try:
+            check_ops_apply(image, version["state"].get("ops", []))
+        except ValueError as exc:
+            raise ValueError(f"Die gespeicherte Version „{version.get('name', '')}“ ist beschädigt. {exc}") from None
+
+
+def op_problem(op) -> str | None:
+    """Prüft einen Bearbeitungsschritt auf genaue Anzahl und Typ seiner Angaben. Liefert die
+    Beanstandung oder None. Ein unbekannter oder unvollständiger Schritt wird nie stillschweigend
+    übergangen – das Bild sähe sonst anders aus als beim Speichern."""
+    def num(v) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+    if not isinstance(op, (list, tuple)) or not op or not isinstance(op[0], str):
+        return "kein Bearbeitungsschritt"
+    kind, args = op[0], list(op[1:])
+    if kind in ("erase", "restore"):
+        if len(args) != 2 or not num(args[0]) or args[0] <= 0:
+            return f"„{kind}“ braucht einen Radius und eine Punktliste"
+        pts = args[1]
+        if not isinstance(pts, (list, tuple)) or not pts or not all(
+                isinstance(p, (list, tuple)) and len(p) == 2 and num(p[0]) and num(p[1]) for p in pts):
+            return f"„{kind}“ hat keine gültige Punktliste"
+    elif kind == "wand":
+        if len(args) != 5 or not all(num(v) for v in args[:3]) or not all(isinstance(v, bool) for v in args[3:]):
+            return "„wand“ braucht x, y, Toleranz und zwei Ja/Nein-Angaben"
+        if args[0] < 0 or args[1] < 0 or not 0 <= args[2] <= 255:
+            return "„wand“ hat Werte außerhalb des gültigen Bereichs"
+    elif kind == "rot":
+        if len(args) != 1 or isinstance(args[0], bool) or args[0] not in (90, 180, 270):
+            return "„rot“ braucht genau 90, 180 oder 270"
+    elif kind == "flip":
+        if len(args) != 1 or args[0] not in ("h", "v"):
+            return "„flip“ braucht genau „h“ oder „v“"
+    elif kind == "crop":
+        if len(args) != 4 or not all(num(v) for v in args):
+            return "„crop“ braucht genau vier Koordinaten"
+        if min(args) < 0 or abs(args[2] - args[0]) < 1 or abs(args[3] - args[1]) < 1:
+            return "„crop“ beschreibt kein Rechteck"
+    elif kind == "persp":
+        if len(args) != 10 or not all(num(v) for v in args):
+            return "„persp“ braucht vier Eckpunkte und die Zielgröße"
+        if args[8] < 1 or args[9] < 1 or args[8] > 30000 or args[9] > 30000:
+            return "„persp“ hat eine ungültige Zielgröße"
+    else:
+        return f"unbekannter Schritt „{kind}“"
+    return None
+
+
+def check_ops_apply(image: Image.Image, ops) -> None:
+    """Probelauf ohne Rechenaufwand: Passen die Schritte zu genau diesem Bild? Verfolgt nur die
+    Bildgröße. Löst ValueError aus, wenn ein Schritt wirkungslos bliebe (z. B. ein Zuschnitt
+    außerhalb des Bildes) – bevor ein Dokument damit geöffnet wird."""
+    w, h = image.size
+    for n, op in enumerate(normalize_ops(ops), 1):
+        kind, problem = op[0], None
+        if kind == "rot" and op[1] in (90, 270):
+            w, h = h, w
+        elif kind == "crop":
+            x0, x1 = max(0, min(op[1], op[3])), min(w, max(op[1], op[3]))
+            y0, y1 = max(0, min(op[2], op[4])), min(h, max(op[2], op[4]))
+            if x1 - x0 < 1 or y1 - y0 < 1:
+                problem = f"der Zuschnitt liegt außerhalb des Bildes ({w} × {h} px)"
+            else:
+                w, h = x1 - x0, y1 - y0
+        elif kind == "persp":
+            corners = [(op[i], op[i + 1]) for i in (1, 3, 5, 7)]
+            if op[9] < 2 or op[10] < 2 or _homography(
+                    [(0, 0), (op[9], 0), (op[9], op[10]), (0, op[10])], corners) is None:
+                problem = "die Entzerrung beschreibt kein Viereck"
+            else:
+                w, h = op[9], op[10]
+        elif kind == "wand" and not (0 <= op[1] < w and 0 <= op[2] < h):
+            problem = f"der Zauberstab-Punkt liegt außerhalb des Bildes ({w} × {h} px)"
+        if problem:
+            raise ValueError(f"Die Projektdaten sind ungültig (Schritt {n} der Bildbearbeitung: {problem}).")
+
+
+def same_file(a: str, b: str, block: int = 1 << 20) -> bool:
+    """Vergleicht zwei Dateien Block für Block – ohne jedes Zwischenspeichern von Ergebnissen
+    (anders als filecmp, das sich auf Größe und Änderungszeit verlässt)."""
+    import os
+    try:
+        if os.path.getsize(a) != os.path.getsize(b):
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                x, y = fa.read(block), fb.read(block)
+                if x != y:
+                    return False
+                if not x:
+                    return True
+    except OSError:
+        return False
+
+
+def release(folders: list) -> None:
+    """Gibt Zwischenordner ausdrücklich frei (statt es der Speicherbereinigung zu überlassen)."""
+    for folder in list(folders):
+        try:
+            folder.cleanup()
+        except Exception:
+            pass
+    folders.clear()
+
+
+def load_image_bytes(data: bytes) -> Image.Image:
+    """Wie `load_image`, aber aus dem Dateiinhalt – damit Anzeige, Trace und Projektdatei garantiert
+    dasselbe Bild verwenden, auch wenn die Datei später verändert wird."""
+    import io
+    im = Image.open(io.BytesIO(data))
+    im = ImageOps.exif_transpose(im)
+    return im.convert("RGBA")
+
+
 # ------------------------------------------------------------ Bildbearbeitung
 #
 # Bearbeitungsschritte (`ops`) werden der Reihe nach auf das Originalbild angewandt:
@@ -181,7 +461,7 @@ def load_image(path: str) -> Image.Image:
 #   ("rot", 90|180|270)  ("flip", "h"|"v")  ("crop", x0, y0, x1, y1)
 # Koordinaten beziehen sich immer auf das Bild, wie es vor dem jeweiligen Schritt aussah.
 
-GEOM_OPS = ("rot", "flip", "crop")
+GEOM_OPS = ("rot", "flip", "crop", "persp")
 _ROT = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_90}
 
 
@@ -200,7 +480,79 @@ def normalize_ops(ops) -> tuple:
             out.append((kind, str(op[1])))
         elif kind == "crop":
             out.append((kind,) + tuple(int(v) for v in op[1:5]))
+        elif kind == "persp":  # vier Ecken (lo, ro, ru, lu) und Zielgröße
+            out.append((kind,) + tuple(round(float(v), 2) for v in op[1:9]) + (int(op[9]), int(op[10])))
     return tuple(out)
+
+
+def _homography(src, dst) -> list | None:
+    """Acht Koeffizienten der projektiven Abbildung, die die vier Punkte `src` auf `dst` legt
+    (für Image.transform: Zielpixel -> Quellpixel). None, wenn die Ecken kein Viereck bilden."""
+    m = []
+    for (x, y), (u, v) in zip(src, dst):
+        m.append([x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u])
+        m.append([0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v])
+    for i in range(8):  # Gauß-Jordan mit Zeilentausch
+        piv = max(range(i, 8), key=lambda r: abs(m[r][i]))
+        if abs(m[piv][i]) < 1e-12:
+            return None
+        m[i], m[piv] = m[piv], m[i]
+        for r in range(8):
+            if r != i:
+                f = m[r][i] / m[i][i]
+                if f:
+                    m[r] = [a - f * b for a, b in zip(m[r], m[i])]
+    return [m[i][8] / m[i][i] for i in range(8)]
+
+
+def perspective_ratio(corners, image_size) -> float | None:
+    """Wahres Seitenverhältnis (Breite : Höhe) eines schräg fotografierten Rechtecks. Die
+    Brennweite wird aus dem Viereck geschätzt; angenommen wird, dass die Bildmitte die optische
+    Mitte ist. None, wenn sich nichts Verlässliches ergibt (dann zählen die Kantenlängen)."""
+    u0, v0 = image_size[0] / 2.0, image_size[1] / 2.0
+    m1, m2, m4, m3 = [(x - u0, y - v0, 1.0) for x, y in corners]   # lo, ro, ru, lu -> m1, m2, m4, m3
+    cross = lambda a, b: (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+    dot = lambda a, b: a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    d2, d3 = dot(cross(m2, m4), m3), dot(cross(m3, m4), m2)
+    if abs(d2) < 1e-9 or abs(d3) < 1e-9:
+        return None
+    k2 = dot(cross(m1, m4), m3) / d2
+    k3 = dot(cross(m1, m4), m2) / d3
+    n2 = tuple(k2 * a - b for a, b in zip(m2, m1))
+    n3 = tuple(k3 * a - b for a, b in zip(m3, m1))
+    flat2 = n2[0] ** 2 + n2[1] ** 2
+    flat3 = n3[0] ** 2 + n3[1] ** 2
+    if flat2 < 1e-9 or flat3 < 1e-9:
+        return None
+    scale = max(image_size)
+    weak2 = abs(n2[2]) * scale < 2e-3 * math.sqrt(flat2)   # diese Kante liegt parallel zur Bildebene
+    weak3 = abs(n3[2]) * scale < 2e-3 * math.sqrt(flat3)
+    if weak2 and weak3:
+        return math.sqrt(flat2 / flat3)  # keine Perspektive: gewöhnliches Seitenverhältnis
+    if weak2 or weak3:
+        # nur um eine Achse gekippt: Die Brennweite lässt sich nicht bestimmen – übliche
+        # Handykamera annehmen (Brennweite etwa 0,8 × längere Bildseite)
+        f2 = (0.8 * scale) ** 2
+    else:
+        f2 = -(n2[0] * n3[0] + n2[1] * n3[1]) / (n2[2] * n3[2])
+        if not (0.05 * scale) ** 2 < f2 < (50 * scale) ** 2:
+            return None
+    ratio2 = (flat2 / f2 + n2[2] ** 2) / (flat3 / f2 + n3[2] ** 2)
+    return math.sqrt(ratio2) if 0.01 < ratio2 < 10000 else None
+
+
+def perspective_size(corners, image_size=None) -> tuple[int, int]:
+    """Zielgröße für eine Entzerrung. Die Pixelzahl richtet sich nach den Kantenlängen des
+    aufgezogenen Vierecks, das Seitenverhältnis – wenn die Bildgröße bekannt ist – nach der
+    geschätzten Perspektive."""
+    (x0, y0), (x1, y1), (x2, y2), (x3, y3) = corners
+    w = (math.hypot(x1 - x0, y1 - y0) + math.hypot(x2 - x3, y2 - y3)) / 2
+    h = (math.hypot(x3 - x0, y3 - y0) + math.hypot(x2 - x1, y2 - y1)) / 2
+    ratio = perspective_ratio(corners, image_size) if image_size else None
+    if ratio and 0.5 < ratio / max(w / max(h, 1e-9), 1e-9) < 2.0:  # nur plausible Korrekturen
+        area = w * h
+        w, h = math.sqrt(area * ratio), math.sqrt(area / ratio)
+    return max(2, round(w)), max(2, round(h))
 
 
 def _geom(im: Image.Image, op) -> Image.Image:
@@ -210,6 +562,15 @@ def _geom(im: Image.Image, op) -> Image.Image:
     if kind == "flip":
         return im.transpose(Image.Transpose.FLIP_LEFT_RIGHT if op[1] == "h"
                             else Image.Transpose.FLIP_TOP_BOTTOM)
+    if kind == "persp":
+        x0, y0, x1, y1, x2, y2, x3, y3, w, h = op[1:11]
+        if w < 2 or h < 2:
+            return im
+        coef = _homography([(0, 0), (w, 0), (w, h), (0, h)], [(x0, y0), (x1, y1), (x2, y2), (x3, y3)])
+        if coef is None:
+            return im
+        return im.transform((w, h), Image.Transform.PERSPECTIVE, coef,
+                            resample=Image.Resampling.BICUBIC, fillcolor=(255, 255, 255, 0))
     x0, y0, x1, y1 = op[1:5]
     x0, x1 = max(0, min(x0, x1)), min(im.width, max(x0, x1))
     y0, y1 = max(0, min(y0, y1)), min(im.height, max(y0, y1))
@@ -820,6 +1181,9 @@ def _trace_image(src: Image.Image, p: dict, im: Image.Image) -> "TraceResult":
         # Der Schwarzweiß-Modus beachtet keine Transparenz: Entfernter Hintergrund muss weiß sein
         alpha = im.getchannel("A")
         px = Image.composite(im.convert("RGB"), Image.new("RGB", im.size, "#FFFFFF"), alpha).convert("RGBA")
+    if p["clustering"] != "bw" and im.getchannel("A").getextrema()[1] == 0:
+        # vollständig durchsichtig (leere Zeichenfläche): Der Vektorisierer stürzt dabei ab
+        return TraceResult([], im.size, src.size, time.perf_counter() - t0, [])
     svg = vtracer_config(p).convert_pixels(px.tobytes(), px.width, px.height)
 
     paths: list[tuple[str, str]] = []
@@ -877,9 +1241,18 @@ def element(res: "TraceResult", edits: dict | None, i: int) -> tuple[str, str] |
         return (fill, remade(el, fill, d)) if d is not None else (fill, el)
     added = edits.get("added") or ()
     if i - n < len(added):
-        color, d = added[i - n]
-        return color, f'<path d="{d}" fill="{color}"/>'
+        return added[i - n][0], added_element(added[i - n])
     return None
+
+
+def added_element(item) -> str:
+    """Element für einen Eintrag aus „added“: (Farbe, Pfad) ist eine Fläche, (Farbe, Pfad, „line“)
+    eine Linie ohne Füllung."""
+    color, d = item[0], item[1]
+    if len(item) > 2 and item[2] == "line":
+        return f'<path d="{d}" fill="none" stroke="{color}"/>'
+    return f'<path d="{d}" fill="{color}"/>'
+
 
 
 def luminance(color: str) -> float:
@@ -904,14 +1277,15 @@ def visible_elements(res: TraceResult, hidden=frozenset(), recolor=None, edits=N
             el = remade(el, fill, replaced[i])
         yield i, final, el, moved.get(i, (0.0, 0.0))
     n = len(res.paths)
-    for j, (color, d) in enumerate(edits.get("added") or ()):
+    for j, item in enumerate(edits.get("added") or ()):
         i = n + j
         if i in deleted:
             continue
+        color = item[0]
         final = colored.get(i) or recolor.get(color, color)
         if final in hidden:
             continue
-        yield i, final, f'<path d="{d}" fill="{color}"/>', moved.get(i, (0.0, 0.0))
+        yield i, final, added_element(item), moved.get(i, (0.0, 0.0))
 
 
 def ordered_elements(res: TraceResult, hidden=frozenset(), recolor=None, edits=None, layers=None) -> list:

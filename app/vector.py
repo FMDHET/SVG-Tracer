@@ -1286,3 +1286,120 @@ def split_cubic(p0, s, t: float):
     ex, ey = lerp(bx, cx), lerp(by, cy)
     fx, fy = lerp(dx, ex), lerp(dy, ey)
     return (ax, ay, dx, dy, fx, fy), (ex, ey, cx, cy, x3, y3)
+
+
+# ------------------------------------------------- Objekte umformen, trennen, vergleichen
+
+def affine_subs(subs: list, m) -> list:
+    """Wendet x' = a·x + c·y + e, y' = b·x + d·y + f auf alle Punkte an (m = (a, b, c, d, e, f))."""
+    a, b, c, d, e, f = m
+    out = []
+    for (x, y), segs, closed in subs:
+        new = []
+        for s in segs:
+            q = []
+            for i in range(0, len(s), 2):
+                q.append(a * s[i] + c * s[i + 1] + e)
+                q.append(b * s[i] + d * s[i + 1] + f)
+            new.append(tuple(q))
+        out.append(((a * x + c * y + e, b * x + d * y + f), new, closed))
+    return out
+
+
+def _line_cut(p, q, a, b) -> float | None:
+    """Stelle t auf der Strecke p–q, an der sie die Strecke a–b kreuzt."""
+    rx, ry = q[0] - p[0], q[1] - p[1]
+    sx, sy = b[0] - a[0], b[1] - a[1]
+    den = rx * sy - ry * sx
+    if abs(den) < 1e-12:
+        return None
+    t = ((a[0] - p[0]) * sy - (a[1] - p[1]) * sx) / den
+    u = ((a[0] - p[0]) * ry - (a[1] - p[1]) * rx) / den
+    return t if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0 else None
+
+
+def _seg_cuts(p0, s, a, b, n: int = 32) -> list[float]:
+    if len(s) == 2:
+        t = _line_cut(p0, s, a, b)
+        return [t] if t is not None and 1e-6 < t < 1 - 1e-6 else []
+    out = []
+    prev = p0
+    for j in range(1, n + 1):
+        cur = _bez((p0, s[0:2], s[2:4], s[4:6]), j / n)
+        t = _line_cut(prev, cur, a, b)
+        if t is not None:
+            v = (j - 1 + t) / n
+            if 1e-6 < v < 1 - 1e-6 and (not out or v - out[-1] > 1e-6):
+                out.append(v)
+        prev = cur
+    return out
+
+
+def split_sub(sub, a, b) -> list | None:
+    """Trennt einen Teilpfad an der Strecke a–b. Liefert offene Stücke oder None, wenn nichts kreuzt."""
+    start, segs, closed = sub
+    segs = list(segs)
+    if closed:
+        last = segs[-1][-2:] if segs else start
+        if math.hypot(last[0] - start[0], last[1] - start[1]) > 1e-9:
+            segs.append((start[0], start[1]))
+    pieces, cur, cur_start, p0, cuts = [], [], tuple(start), tuple(start), 0
+    for s in segs:
+        rest, q0, base = tuple(s), p0, 0.0
+        for t in _seg_cuts(p0, s, a, b):
+            u = (t - base) / (1 - base)
+            if len(rest) == 2:
+                first = (q0[0] + (rest[0] - q0[0]) * u, q0[1] + (rest[1] - q0[1]) * u)
+                mid = first
+            else:
+                first, rest = split_cubic(q0, rest, u)
+                mid = first[4:6]
+            cur.append(tuple(first))
+            pieces.append((cur_start, cur, False))
+            cur_start, cur, q0, base = tuple(mid), [], tuple(mid), t
+            cuts += 1
+        cur.append(tuple(rest))
+        p0 = tuple(s[-2:])
+    pieces.append((cur_start, cur, False))
+    if not cuts:
+        return None
+    if closed and len(pieces) > 1:
+        first, last = pieces.pop(0), pieces.pop()
+        pieces.insert(0, (last[0], last[1] + first[1], False))
+    return pieces
+
+
+def _dist_to_lines(x: float, y: float, lines: list) -> float:
+    best = float("inf")
+    for pts in lines:
+        for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+            dx, dy = x2 - x1, y2 - y1
+            den = dx * dx + dy * dy
+            t = 0.0 if den <= 0 else max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / den))
+            d = (x - x1 - t * dx) ** 2 + (y - y1 - t * dy) ** 2
+            if d < best:
+                best = d
+    return math.sqrt(best)
+
+
+def same_shape(subs_a: list, subs_b: list, eps: float, samples: int = 80) -> bool:
+    """Ob zwei Pfade deckungsgleich sind (auch bei anderer Richtung oder anderem Startpunkt)."""
+    if len(subs_a) != len(subs_b) or not subs_a:
+        return False
+    lines = []
+    for subs in (subs_a, subs_b):
+        cur = []
+        for sub in subs:
+            pts = flatten(sub, 1.0, 24)
+            if sub[2] and pts:
+                pts = pts + [pts[0]]
+            cur.append(pts)
+        lines.append(cur)
+    for mine, other in ((lines[0], lines[1]), (lines[1], lines[0])):
+        pts = [q for line in mine for q in line]
+        if len(pts) < 2:
+            return False
+        step = max(1, len(pts) // samples)
+        if any(_dist_to_lines(x, y, other) > eps for x, y in pts[::step]):
+            return False
+    return True

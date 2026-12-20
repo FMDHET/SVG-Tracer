@@ -400,7 +400,7 @@ class TimeDialog(QDialog):
 # ------------------------------------------------------------------ Mehrfachanordnung
 
 class NestDialog(QDialog):
-    """Verteilt Kopien des Motivs im Raster auf einer Materialplatte."""
+    """Verteilt Kopien des Motivs auf einer Materialplatte – im Raster oder nach der Form."""
 
     def __init__(self, win):
         super().__init__(win)
@@ -424,7 +424,17 @@ class NestDialog(QDialog):
         form.addRow("Abstand zwischen Motiven", self.gap)
         form.addRow("Anzahl", self.count)
         form.addRow(self.rotate)
+        self.shape = QCheckBox("Nach der Form anordnen (Kopien greifen ineinander)")
+        self.shape.setChecked(str(s.value("nest_shape", "true")).lower() != "false")
+        self.shape.setToolTip("Legt jede Kopie so dicht wie möglich an die schon gelegten – auch um 180° "
+                              "gedreht in deren Lücken. Ohne Haken wird im Raster nach dem umschließenden "
+                              "Rechteck angeordnet.")
+        form.addRow(self.shape)
         lay.addLayout(form)
+        self._cache: dict = {}
+        self._outline = None
+        self.shape_area = 0.0
+        self.grid_wins = False
         self.info = QLabel("")
         self.info.setWordWrap(True)
         lay.addWidget(self.info)
@@ -437,6 +447,7 @@ class NestDialog(QDialog):
         for w in (self.sheet_w, self.sheet_h, self.margin, self.gap, self.count):
             w.valueChanged.connect(self.update_info)
         self.rotate.toggled.connect(self.update_info)
+        self.shape.toggled.connect(self.update_info)
         self.update_info()
 
     def item_size(self) -> tuple[float, float, float, float]:
@@ -447,18 +458,45 @@ class NestDialog(QDialog):
         m = r.cut_margin * tw / r.out_size[0]
         return (tw + 2 * m) * s, (th + 2 * m) * s, s, m
 
-    def places(self) -> list:
+    def outline(self) -> list:
+        """Was ein Motiv an Fläche belegt: die Schnittkontur, sonst alle Pfade (in mm)."""
+        if self._outline is None:
+            layers = self.win.laser_lines(optimize=False)
+            cut = [l for l in layers if l[2] == "cut"]
+            self._outline = [line for l in (cut or layers) for line in l[3]]
+        return self._outline
+
+    def places(self, count: int | None = None) -> list:
         w, h, _, _ = self.item_size()
-        return laser.nest(w, h, self.sheet_w.value(), self.sheet_h.value(), self.gap.value(),
-                          self.margin.value(), int(self.count.value()), self.rotate.isChecked())
+        count = int(self.count.value()) if count is None else count
+        args = (self.sheet_w.value(), self.sheet_h.value(), self.gap.value(), self.margin.value(),
+                self.rotate.isChecked())
+        if not self.shape.isChecked():
+            return laser.nest(w, h, args[0], args[1], args[2], args[3], count, args[4])
+        if args not in self._cache:  # das Füllen der Platte dauert einen Moment – nur einmal je Einstellung
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                self._cache = {args: laser.nest_shapes(self.outline(), w, h, args[0], args[1], args[2], args[3],
+                                                       0, args[4])}
+            finally:
+                QApplication.restoreOverrideCursor()
+        full, self.shape_area = self._cache[args]
+        grid = laser.nest(w, h, args[0], args[1], args[2], args[3], 0, args[4])
+        self.grid_wins = len(grid) > len(full)  # kompakte Formen (Rechtecke) liegen im Raster dichter
+        if self.grid_wins:
+            full = grid
+        return full[:count] if count else full
 
     def update_info(self):
         w, h, _, _ = self.item_size()
         places = self.places()
-        fits = len(laser.nest(w, h, self.sheet_w.value(), self.sheet_h.value(), self.gap.value(),
-                              self.margin.value(), 0, self.rotate.isChecked()))
-        used = len(places) * w * h / max(1.0, self.sheet_w.value() * self.sheet_h.value()) * 100
+        fits = len(self.places(0))
+        by_shape = self.shape.isChecked()
+        each = self.shape_area if by_shape and not self.grid_wins else w * h
+        used = len(places) * each / max(1.0, self.sheet_w.value() * self.sheet_h.value()) * 100
         turned = sum(1 for p in places if p[2])
+        grid = len(laser.nest(w, h, self.sheet_w.value(), self.sheet_h.value(), self.gap.value(),
+                              self.margin.value(), 0, self.rotate.isChecked()))
         text = (f"Motiv: {w:.1f} × {h:.1f} mm (mit Schnittrand). Auf die Platte passen {fits} Stück; "
                 f"angeordnet werden {len(places)}" + (f", davon {turned} gedreht" if turned else "")
                 + f". Ausnutzung der Platte: {used:.0f} %.").replace(".", ",")
@@ -466,7 +504,14 @@ class NestDialog(QDialog):
         want = int(self.count.value())
         if want and want > fits:
             text += f" Gewünscht sind {want} – {want - fits} passen nicht mehr auf diese Platte."
-        text += " Angeordnet wird nach dem umschließenden Rechteck, nicht nach der Form."
+        if by_shape:
+            text += (" Bei diesem Motiv liegt das Raster dichter als die Anordnung nach der Form – es wird verwendet."
+                     if self.grid_wins else
+                     f" Nach der Form angeordnet; im Raster wären es {grid} Stück." if fits != grid
+                     else " Nach der Form angeordnet – bei diesem Motiv bringt das gegenüber dem Raster nichts.")
+
+        else:
+            text += " Angeordnet wird nach dem umschließenden Rechteck, nicht nach der Form."
         self.info.setText(text)
         self.export_button.setEnabled(bool(places))
 
@@ -477,8 +522,9 @@ class NestDialog(QDialog):
                        ("count", self.count)):
             s.setValue("nest_" + key, w.value())
         s.setValue("nest_rotate", self.rotate.isChecked())
-        path, chosen = QFileDialog.getSaveFileName(
-            self, "Anordnung exportieren", win._stem() + "_platte.svg",
+        s.setValue("nest_shape", self.shape.isChecked())
+        path, chosen = win.ask_save(
+            "Anordnung exportieren", win._stem() + "_platte.svg",
             "SVG (*.svg);;DXF (*.dxf);;LightBurn-Projekt (*.lbrn2)")
         if not path:
             return
@@ -488,7 +534,7 @@ class NestDialog(QDialog):
             path += ext
         try:
             data = self.build(ext)
-            with open(path, "w", encoding="utf-8" if ext != ".dxf" else "ascii", errors="replace") as fh:
+            with engine.atomic(path, encoding="utf-8" if ext != ".dxf" else "ascii", errors="replace") as fh:
                 fh.write(data)
         except OSError as exc:
             QMessageBox.warning(self, "Mehrfachanordnung", f"Export fehlgeschlagen.\n\n{exc}")
@@ -509,8 +555,8 @@ class NestDialog(QDialog):
                    f'<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="{sw:g}mm" height="{sh:g}mm" '
                    f'viewBox="0 0 {sw:g} {sh:g}">\n']
             for n, (x, y, rot) in enumerate(places, 1):
-                t = f"translate({x + h:.3f},{y:.3f}) rotate(90) " if rot else f"translate({x:.3f},{y:.3f}) "
-                out.append(f'<g id="motiv-{n}" transform="{t}scale({s:.6g}) translate({m:.3f},{m:.3f})">\n')
+                t = laser.place_transform(x, y, rot, w, h)
+                out.append(f'<g id="motiv-{n}" transform="{t} scale({s:.6g}) translate({m:.3f},{m:.3f})">\n')
                 out.append(inner)
                 out.append("</g>\n")
             out.append("</svg>\n")
@@ -521,8 +567,7 @@ class NestDialog(QDialog):
             placed = []
             for x, y, rot in places:
                 for pts, closed in lines:
-                    placed.append(([(x + h - py, y + px) for px, py in pts] if rot
-                                   else [(x + px, y + py) for px, py in pts], closed))
+                    placed.append(([laser.place_point(x, y, rot, w, h, px, py) for px, py in pts], closed))
             merged.append((name, color, kind, placed))
         if ext == ".lbrn2":
             return laser.lightburn(merged, win.laser_settings())

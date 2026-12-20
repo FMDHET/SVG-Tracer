@@ -11,7 +11,7 @@ def worker_main(conn) -> None:
     engine.POOL_ENABLED = True
     from PIL import Image, ImageChops
 
-    cached_path = None
+    cached_key = None    # (Pfad, Ladezähler der Oberfläche): ändert sich einer, ist es ein anderes Bild
     source = None
     ops_done = None      # Bearbeitungsschritte, die in base/erase bereits stecken
     base = erase = None  # Bild nach Zuschnitt/Drehung, Radiermaske
@@ -29,14 +29,24 @@ def worker_main(conn) -> None:
             return
         if job is None:
             return
-        job_id, path, params, want_prepared, ops, draft = job
+        job_id, path, params, want_prepared, ops, draft = job[:6]
+        stamp = job[6] if len(job) > 6 else None
         try:
             ops = tuple(ops)
-            if path != cached_path:
+            if (path, stamp) != cached_key:
+                # Anderes Bild (oder dieselbe Datei neu geöffnet): Nichts aus dem vorigen darf überleben –
+                # auch nicht die Bildvorbereitung, die Masken, der Trace und die Schnellvorschau.
+                cached_key = None
+                source = base = erase = image = None
+                ops_done = image_key = None
+                masks = {}
+                trace_key = trace = None
+                pre_key = pre = None
+                small_key = small = small_erase = None
                 source = engine.load_image(path)
                 if source.width * source.height > 3_000_000:
                     engine.warm_pool()  # große Bilder: Kerne schon einmal bereitstellen
-                cached_path, ops_done, image_key = path, None, None
+                cached_key = (path, stamp)
             if ops != ops_done:
                 if ops_done is not None and ops[:len(ops_done)] == ops_done:
                     base, erase = engine.apply_ops(source, ops[len(ops_done):], (base, erase))
@@ -103,6 +113,8 @@ def worker_main(conn) -> None:
             if erase is not None:
                 extra["mask"] = (erase.width, erase.height, erase.tobytes())
             conn.send((job_id, "ok", result, extra))
-        except Exception as exc:  # an die Oberfläche melden statt den Prozess zu verlieren
+        except (Exception, BaseException) as exc:  # auch ein Absturz im Vektorisierer (Rust-Panik) darf den Prozess nicht beenden
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
             traceback.print_exc()
             conn.send((job_id, "error", f"{type(exc).__name__}: {exc}", None))

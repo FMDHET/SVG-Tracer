@@ -18,7 +18,25 @@ _NAMES = {"black": "#000000", "white": "#FFFFFF", "red": "#FF0000", "green": "#0
           "magenta": "#FF00FF", "fuchsia": "#FF00FF", "brown": "#A52A2A", "navy": "#000080",
           "maroon": "#800000", "olive": "#808000", "teal": "#008080", "pink": "#FFC0CB"}
 _SKIP = {"defs", "clipPath", "mask", "symbol", "pattern", "marker", "metadata", "style", "title", "desc",
-         "linearGradient", "radialGradient", "filter", "text", "image", "use"}
+         "linearGradient", "radialGradient", "filter"}
+_STYLE_KEYS = ("fill", "stroke", "display", "visibility", "font-family", "font-size", "font-weight",
+               "font-style", "text-anchor")
+_HREF = ("href", "{http://www.w3.org/1999/xlink}href")
+# Was beim Import nicht oder nur vereinfacht übernommen wird – Schlüssel für „notes“
+NOTE_TEXT = {
+    "text": "Texte wurden nicht übernommen",
+    "text_converted": "Texte wurden in Pfade umgewandelt (Schriftart kann abweichen)",
+    "image": "eingebettete Bilder wurden ausgelassen",
+    "gradient": "Verläufe wurden durch ihre erste Farbe ersetzt",
+    "pattern": "Musterfüllungen wurden durch Schwarz ersetzt",
+    "clip": "Beschneidungspfade wurden nicht angewendet",
+    "mask": "Masken wurden nicht angewendet",
+    "filter": "Filtereffekte wurden nicht angewendet",
+    "stroke": "Konturen an gefüllten Formen wurden weggelassen",
+    "opacity": "Transparenz wurde nicht übernommen",
+    "use": "Verweise auf nicht vorhandene Elemente wurden ausgelassen",
+    "broken": "fehlerhafte Formen wurden ausgelassen",
+}
 IDENTITY = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 
@@ -292,20 +310,48 @@ def _shape(tag: str, el) -> list:
 
 def _style(el, inherited: dict) -> dict:
     out = dict(inherited)
-    for key in ("fill", "stroke", "display", "visibility"):
+    out.pop("display", None)  # display wird nicht vererbt; der Elternknoten wurde schon geprüft
+    for key in _STYLE_KEYS:
         if el.get(key) is not None:
             out[key] = el.get(key)
+    rules = inherited.get("_css") or {}
+    tag = el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
+    for sel in [tag] + ["." + c for c in (el.get("class") or "").split()] + (["#" + el.get("id")] if el.get("id") else []):
+        out.update(rules.get(sel, {}))
     for part in (el.get("style") or "").split(";"):
         if ":" in part:
             key, value = part.split(":", 1)
-            if key.strip() in ("fill", "stroke", "display", "visibility"):
+            if key.strip() in _STYLE_KEYS:
                 out[key.strip()] = value.strip()
     return out
 
 
-def load(text: str, prec: int = 3) -> dict:
+def _css_rules(root) -> dict:
+    """Einfache Regeln aus <style>: Element-, Klassen- und ID-Selektoren."""
+    rules: dict = {}
+    for node in root.iter():
+        if isinstance(node.tag, str) and node.tag.rsplit("}", 1)[-1] == "style" and node.text:
+            css = re.sub(r"/\*.*?\*/", "", node.text, flags=re.S)
+            for sels, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+                decl = {}
+                for part in body.split(";"):
+                    if ":" in part:
+                        key, value = part.split(":", 1)
+                        if key.strip() in _STYLE_KEYS:
+                            decl[key.strip()] = value.strip()
+                for sel in sels.split(","):
+                    sel = sel.strip()
+                    if decl and re.fullmatch(r"[.#]?[\w-]+", sel):
+                        rules.setdefault(sel, {}).update(decl)
+    return rules
+
+
+def load(text: str, prec: int = 3, text_path=None) -> dict:
     """Liefert {„paths“: [(Farbe, Element)], „size“: (Breite, Höhe) der Zeichenfläche,
-    „width_mm“: Breite in mm oder None}. Wirft ValueError bei unlesbaren Dateien."""
+    „width_mm“: Breite in mm oder None, „notes“: {Schlüssel aus NOTE_TEXT: Anzahl}}.
+    `text_path(text, x, y, family, size, bold, italic) -> (Teilpfade, Vorschub)` wandelt Schrift
+    in Pfade um; ohne sie werden Texte ausgelassen und in „notes“ gezählt.
+    Wirft ValueError bei unlesbaren Dateien."""
     try:
         root = ET.fromstring(text)
     except ET.ParseError as exc:
@@ -325,31 +371,40 @@ def load(text: str, prec: int = 3) -> dict:
         vw = vh = 0.0
     paths: list = []
     extent = [float("inf"), float("inf"), float("-inf"), float("-inf")]
+    notes: dict = {}
+    ids = {n.get("id"): n for n in root.iter() if n.get("id")}
 
-    def walk(node, m, style):
-        tag = local(node.tag)
-        if tag in _SKIP:
-            return
-        style = _style(node, style)
-        if style.get("display") == "none" or style.get("visibility") == "hidden":
-            return
-        m = _mul(m, _transform(node.get("transform")))
-        if tag in ("svg", "g", "a", "switch"):
-            for child in node:
-                walk(child, m, style)
-            return
-        try:
-            subs = _shape(tag, node)
-        except (ValueError, IndexError):
-            return
-        if not subs:
-            return
-        fill = _color(style.get("fill", "#000000"))
-        stroke = _color(style.get("stroke"))
-        if tag in ("line", "polyline"):  # Linien haben keine Fläche
-            fill, stroke = None, stroke or "#000000"
-        if fill is None and stroke is None:
-            return
+    def note(key, n=1):
+        notes[key] = notes.get(key, 0) + n
+
+    def paint(value, default=None):
+        """Farbe einer Füllung/Kontur; Verweise auf Verläufe und Muster werden aufgelöst."""
+        if value is None:
+            return default
+        v = value.strip()
+        if v.startswith("url("):
+            target = ids.get(v[4:].split(")")[0].strip(" '\"#"))
+            seen = set()
+            while target is not None and id(target) not in seen:
+                seen.add(id(target))
+                kind = local(target.tag)
+                if kind in ("linearGradient", "radialGradient"):
+                    for stop in target:
+                        if local(stop.tag) == "stop":
+                            c = stop.get("stop-color") or dict(
+                                p.split(":", 1) for p in (stop.get("style") or "").split(";") if ":" in p
+                            ).get("stop-color")
+                            note("gradient")
+                            return _color(c) or "#000000"
+                    ref = next((target.get(k) for k in _HREF if target.get(k)), None)
+                    target = ids.get(ref[1:]) if ref and ref.startswith("#") else None
+                    continue
+                break
+            note("pattern")
+            return "#000000"
+        return _color(v)
+
+    def add(subs, fill, stroke, m):
         subs = _apply(subs, m)
         bb = vector.bbox(subs)
         if bb:
@@ -357,8 +412,144 @@ def load(text: str, prec: int = 3) -> dict:
             extent[2], extent[3] = max(extent[2], bb[2]), max(extent[3], bb[3])
         paths.append((fill, stroke, subs))
 
-    walk(root, IDENTITY, {})
+    def text_runs(node, style, out):
+        """Sammelt [Text, Stil, x, y, dx, dy]; die Position gilt für das erste Stück eines Knotens."""
+        style = _style(node, style)
+
+        def num(key):
+            parts = (node.get(key) or "").replace(",", " ").split()
+            return _length_mm(parts[0])[0] if parts else None
+
+        place = [num("x"), num("y"), num("dx") or 0.0, num("dy") or 0.0]
+
+        def emit(content):
+            if content and content.strip():
+                out.append([" ".join(content.split()) + (" " if content[-1:].isspace() else ""), style, *place])
+                place[:] = [None, None, 0.0, 0.0]
+
+        emit(node.text)
+        for child in node:
+            if local(child.tag) in ("tspan", "textPath", "a"):
+                if any(v for v in place):  # Position des Elternknotens an das Kind weitergeben
+                    for key, v in zip(("x", "y", "dx", "dy"), place):
+                        if v and child.get(key) is None:
+                            child.set(key, repr(v))
+                    place[:] = [None, None, 0.0, 0.0]
+                text_runs(child, style, out)
+            emit(child.tail)
+
+    def text(node, m, style):
+        if text_path is None:
+            note("text")
+            return
+        runs: list = []
+        text_runs(node, style, runs)
+        if not runs:
+            return
+        cx = cy = 0.0
+        line: list = []  # (Teilpfade, Stil) seit der letzten festen x-Position
+        start = 0.0
+
+        def flush():
+            if line:
+                anchor = line[0][1].get("text-anchor", "start")
+                width = cx - start
+                shift = -width / 2 if anchor == "middle" else -width if anchor == "end" else 0.0
+                for subs, st in line:
+                    fill = paint(st.get("fill"), "#000000")
+                    if subs and fill is not None:
+                        add(vector.transform_subs(subs, 1.0, shift, 0.0), fill, None, m)
+                line.clear()
+
+        done = False
+        for content, st, x, y, dx, dy in runs:
+            if x is not None:
+                flush()
+                cx = start = x
+            if y is not None:
+                cy = y
+            cx += dx
+            cy += dy
+            size = _length_mm(st.get("font-size", "16"))[0] or 16.0
+            family = (st.get("font-family") or "").split(",")[0].strip(" '\"")
+            bold = str(st.get("font-weight", "")).strip() in ("bold", "bolder", "600", "700", "800", "900")
+            italic = st.get("font-style", "") in ("italic", "oblique")
+            try:
+                subs, adv = text_path(content, cx, cy, family, size, bold, italic)
+            except Exception:
+                note("text")
+                continue
+            line.append((subs, st))
+            cx += adv
+            done = True
+        flush()
+        if done:
+            note("text_converted")
+
+    def walk(node, m, style, depth=0):
+        tag = local(node.tag)
+        if tag in _SKIP or not tag:
+            return
+        style = _style(node, style)
+        if style.get("display") == "none" or style.get("visibility") == "hidden":
+            return
+        if node.get("clip-path") or "clip-path" in (node.get("style") or ""):
+            note("clip")
+        if node.get("mask") or re.search(r"(^|;)\s*mask\s*:", node.get("style") or ""):
+            note("mask")
+        if node.get("filter") or re.search(r"(^|;)\s*filter\s*:", node.get("style") or ""):
+            note("filter")
+        m = _mul(m, _transform(node.get("transform")))
+        if tag in ("svg", "g", "a", "switch"):
+            for child in node:
+                walk(child, m, style, depth)
+            return
+        if tag == "use":
+            ref = next((node.get(k) for k in _HREF if node.get(k)), "")
+            target = ids.get(ref[1:]) if ref.startswith("#") else None
+            if target is None or depth > 12:
+                note("use")
+                return
+            dx = _length_mm(node.get("x"))[0] or 0.0
+            dy = _length_mm(node.get("y"))[0] or 0.0
+            m2 = _mul(m, (1.0, 0.0, 0.0, 1.0, dx, dy))
+            if local(target.tag) == "symbol":
+                st = _style(target, style)
+                for child in target:
+                    walk(child, m2, st, depth + 1)
+            else:
+                walk(target, m2, style, depth + 1)
+            return
+        if tag == "image":
+            note("image")
+            return
+        if tag == "text":
+            text(node, m, style)
+            return
+        try:
+            subs = _shape(tag, node)
+        except (ValueError, IndexError):
+            note("broken")
+            return
+        if not subs:
+            return
+        fill = paint(style.get("fill"), "#000000")
+        stroke = paint(style.get("stroke"))
+        if tag in ("line", "polyline"):  # Linien haben keine Fläche
+            fill, stroke = None, stroke or "#000000"
+        if fill is None and stroke is None:
+            return
+        if fill is not None and stroke is not None and stroke != fill:
+            note("stroke")
+        opacity = node.get("opacity") or node.get("fill-opacity")
+        if opacity not in (None, "1", "1.0"):
+            note("opacity")
+        add(subs, fill, stroke, m)
+
+    walk(root, IDENTITY, {"_css": _css_rules(root)})
     if not paths:
+        if notes.get("text"):
+            raise ValueError("Die SVG enthält nur Text, der sich hier nicht in Pfade umwandeln lässt.")
         raise ValueError("Die SVG enthält keine Pfade oder Formen, die sich bearbeiten lassen.")
     if vw <= 0 or vh <= 0:  # keine Größe angegeben: Ausdehnung des Inhalts
         vx, vy, vw, vh = extent[0], extent[1], extent[2] - extent[0], extent[3] - extent[1]
@@ -373,4 +564,9 @@ def load(text: str, prec: int = 3) -> dict:
             out.append((fill, f'<path d="{d}" fill="{fill}"/>'))
         else:
             out.append((stroke, f'<path d="{d}" fill="none" stroke="{stroke}"/>'))
-    return {"paths": out, "size": (vw, vh), "width_mm": w_mm}
+    return {"paths": out, "size": (vw, vh), "width_mm": w_mm, "notes": notes}
+
+
+def notes_text(notes: dict) -> list[str]:
+    """Lesbare Hinweise zu dem, was beim Import vereinfacht oder ausgelassen wurde."""
+    return [f"{NOTE_TEXT[k]} ({n}×)" for k, n in notes.items() if k in NOTE_TEXT and n]
