@@ -8,7 +8,7 @@ image_types = ["public.png", "public.jpeg", "public.tiff", "com.microsoft.bmp",
 a = Analysis(
     [os.path.join(root, "app", "main.py")],
     pathex=[os.path.join(root, "app")],
-    hiddenimports=["gui", "worker", "engine", "vector"],
+    hiddenimports=["gui", "gui_extra", "worker", "engine", "vector", "laser", "svgimport"],
     excludes=["tkinter", "numpy"],
 )
 pyz = PYZ(a.pure)
@@ -20,7 +20,7 @@ app = BUNDLE(
     name="SVG Tracer.app",
     icon=os.path.join(root, "build", "icon.icns"),
     bundle_identifier="local.svgtracer",
-    version="1.1.0",
+    version="1.3.0",
     info_plist={
         "CFBundleDisplayName": "SVG Tracer",
         "NSHighResolutionCapable": True,

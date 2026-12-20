@@ -8,7 +8,8 @@ import traceback
 
 def worker_main(conn) -> None:
     import engine
-    from PIL import ImageChops
+    engine.POOL_ENABLED = True
+    from PIL import Image, ImageChops
 
     cached_path = None
     source = None
@@ -19,6 +20,8 @@ def worker_main(conn) -> None:
     masks: dict = {}
     trace_key = None
     trace = None
+    pre_key = pre = None
+    small_key = small = small_erase = None
     while True:
         try:
             job = conn.recv()
@@ -26,11 +29,13 @@ def worker_main(conn) -> None:
             return
         if job is None:
             return
-        job_id, path, params, want_prepared, ops = job
+        job_id, path, params, want_prepared, ops, draft = job
         try:
             ops = tuple(ops)
             if path != cached_path:
                 source = engine.load_image(path)
+                if source.width * source.height > 3_000_000:
+                    engine.warm_pool()  # große Bilder: Kerne schon einmal bereitstellen
                 cached_path, ops_done, image_key = path, None, None
             if ops != ops_done:
                 if ops_done is not None and ops[:len(ops_done)] == ops_done:
@@ -44,14 +49,35 @@ def worker_main(conn) -> None:
                 image_key, masks, trace_key = color, {}, None
 
             def mask_for(tolerance, connected):
-                key = (tolerance, connected)
+                chroma, smooth = bool(params["bg_chroma"]), int(params["bg_smooth"])
+                key = (tolerance, connected, chroma, smooth)
                 if key not in masks:
                     if len(masks) > 4:
                         masks.clear()
-                    m = engine.background_mask(image, tolerance, connected, color)
+                    m = engine.background_mask(image, tolerance, connected, color, chroma, smooth)
                     # Radiertes gilt als Hintergrund, auch mitten im Motiv
                     masks[key] = ImageChops.lighter(m, erase) if erase is not None else m
                 return masks[key]
+
+            if draft:
+                # Schnellvorschau auf einem verkleinerten Bild; das volle Ergebnis folgt sofort danach
+                g, dp = engine.draft_setup(image.size, engine.effective_params(params, image.size))
+                dp = {k: v for k, v in dp.items() if k != "_regions"}  # Bereiche erst im vollen Ergebnis
+                if small_key != (ops, color):
+                    size = (max(1, round(image.width * g)), max(1, round(image.height * g)))
+                    small = image.resize(size, Image.BILINEAR) if g < 1 else image
+                    small_erase = erase.resize(size, Image.NEAREST) if (erase is not None and g < 1) else erase
+                    small_key = (ops, color)
+                dbg = None
+                if params["bg_remove"]:
+                    dbg = engine.background_mask(small, params["bg_tolerance"], params["bg_connected"],
+                                                 color, bool(params["bg_chroma"]), int(dp["bg_smooth"]))
+                    if small_erase is not None:
+                        dbg = ImageChops.lighter(dbg, small_erase)
+                from dataclasses import replace
+                result = replace(engine.run_trace(small, dp, dbg), out_size=image.size)
+                conn.send((job_id, "ok", result, {"prepared": None, "mask": None, "draft": True}))
+                continue
 
             bg = mask_for(params["bg_tolerance"], params["bg_connected"]) if params["bg_remove"] else None
             eff = engine.effective_params(params, image.size)
@@ -59,14 +85,20 @@ def worker_main(conn) -> None:
             key = repr(sorted((k, v) for k, v in eff.items()
                               if not k.startswith("cut_") and k not in engine.LASER_KEYS))
             if key != trace_key:
-                trace = engine.run_trace(image, eff, bg)
+                # Die Bildvorbereitung bleibt gültig, solange nur Trace-Regler bewegt werden
+                pk = (ops, color, tuple(eff.get(k) for k in engine.PREP_KEYS),
+                      params["bg_remove"] and (params["bg_tolerance"], params["bg_connected"],
+                                               params["bg_chroma"], params["bg_smooth"]))
+                if pk != pre_key:
+                    pre, pre_key = engine.preprocess(image, eff, bg), pk
+                trace = engine.run_trace(image, eff, bg, pre)
                 trace.sig = hashlib.md5((key + repr(ops)).encode()).hexdigest()[:16]
                 trace_key = key
             cut_bg = mask_for(params["cut_tolerance"], True) if params["cut_enable"] else None
             result = engine.with_cut(trace, image, cut_bg, params)
-            extra = {"prepared": None, "mask": None}
+            extra = {"prepared": None, "mask": None, "draft": False}
             if want_prepared:
-                im = engine.preprocess(image, eff, bg)
+                im = pre if pre_key is not None and trace_key == key and pre is not None else engine.preprocess(image, eff, bg)
                 extra["prepared"] = (im.width, im.height, im.tobytes())
             if erase is not None:
                 extra["mask"] = (erase.width, erase.height, erase.tobytes())
