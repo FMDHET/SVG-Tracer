@@ -8,7 +8,17 @@ import traceback
 
 def worker_main(conn) -> None:
     import engine
+    previous = engine.POOL_ENABLED
     engine.POOL_ENABLED = True
+    try:
+        _run(conn)
+    finally:
+        engine.POOL_ENABLED = previous
+        engine.close_pool()
+
+
+def _run(conn) -> None:
+    import engine
     from PIL import Image, ImageChops
 
     cached_key = None    # (Pfad, Ladezähler der Oberfläche): ändert sich einer, ist es ein anderes Bild
@@ -44,8 +54,6 @@ def worker_main(conn) -> None:
                 pre_key = pre = None
                 small_key = small = small_erase = None
                 source = engine.load_image(path)
-                if source.width * source.height > 3_000_000:
-                    engine.warm_pool()  # große Bilder: Kerne schon einmal bereitstellen
                 cached_key = (path, stamp)
             if ops != ops_done:
                 if ops_done is not None and ops[:len(ops_done)] == ops_done:

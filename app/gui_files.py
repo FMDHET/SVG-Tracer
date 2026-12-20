@@ -306,7 +306,7 @@ class FilesMixin:
         self.layer_order, self.locked, self.groups = [], set(), {}
         self.imported = imported
         self.versions = [v for v in (project or {}).get("versions", []) if isinstance(v, dict) and "state" in v]
-        self.untitled = (project or {}).get("untitled") or None
+        self.untitled = None if project_path else (project or {}).get("untitled") or None
         self.source_name = (project or {}).get("source_name") or os.path.basename(path)
         self.canvas.guides = []
         self.canvas.set_markers([])
@@ -429,6 +429,11 @@ class FilesMixin:
             return False
         if not path.lower().endswith(PROJECT_EXT):
             path += PROJECT_EXT
+        owner = self._open_doc_index(path)
+        if owner is not None and owner != self.doc_index:
+            QMessageBox.warning(self, APP_NAME, "Dieses Projekt ist in einem anderen Tab geöffnet. "
+                                "Bitte einen anderen Dateinamen wählen oder den anderen Tab zuerst schließen.")
+            return False
         try:
             self._write_project(path)
         except (OSError, ValueError, TypeError) as exc:
@@ -436,6 +441,7 @@ class FilesMixin:
             QMessageBox.warning(self, APP_NAME, f"Das Projekt konnte nicht gespeichert werden.\n\n{exc}")
             return False
         self.project_path = path
+        self.untitled = None
         self.dirty = False
         self._drop_autosave()
         self._remember(path)
@@ -476,6 +482,8 @@ class FilesMixin:
         image_name = data["image"]
         if origin is not None:
             data["origin"] = origin
+        else:
+            data.pop("untitled", None)  # nur die automatische Sicherung braucht den vorläufigen Namen
         # Nie etwas schreiben, das sich danach nicht mehr öffnen ließe: dieselbe Prüfung wie beim Laden.
         text = json.dumps(data, indent=1)
         engine.check_project(json.loads(text))

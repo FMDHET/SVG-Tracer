@@ -135,7 +135,7 @@ _NODE_RE = re.compile(r"[MLCQSTAHVmlcqstahv]")
 _RUN_RE = re.compile(b"\xff+")
 
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 
 def export_config(params: dict, source: str | None = None, hidden=(), recolor=None) -> dict:
@@ -806,7 +806,7 @@ def effective_params(p: dict, src_size: tuple[int, int]) -> dict:
 
 # ------------------------------------------------------------ Vorbereitung
 
-_POOL = None
+_BAND_WORKERS = []  # je Filterprozess eine eigene Leitung, keine gemeinsamen Warteschlangen
 POOL_ENABLED = False  # nur der Trace-Prozess darf Hilfsprozesse starten
 try:  # Anzahl aus den Einstellungen der App, sonst alle Kerne
     CORES = max(1, min(os.cpu_count() or 1, int(os.environ.get("SVGTRACER_CORES", "0")) or (os.cpu_count() or 1)))
@@ -836,38 +836,85 @@ def _band_job(job):
     return im.filter(flt).crop((0, top, size[0], top + height)).tobytes()
 
 
+def _band_worker(conn):
+    """Pro Auftrag kommt genau ein Streifen über diese Leitung zurück."""
+    _pool_guard()
+    with conn:
+        try:
+            while True:
+                job = conn.recv()
+                try:
+                    result = _band_job(job)
+                except Exception as exc:
+                    conn.send(f"{type(exc).__name__}: {exc}")
+                else:
+                    conn.send(result)
+                    del result
+                del job
+        except (EOFError, OSError):
+            return  # Trace beendet oder abgebrochen
+
+
+def _band_connections(count: int):
+    """Erst bei einem großen Filter starten und für weitere Filter wiederverwenden.
+    Der Trace darf jederzeit hart abgebrochen werden. Pipes brauchen im Gegensatz zu
+    multiprocessing.Pool keine benannten Semaphoren, die dabei zurückbleiben könnten."""
+    import multiprocessing
+    ctx = multiprocessing.get_context("spawn")
+    while len(_BAND_WORKERS) < count:
+        parent, child = ctx.Pipe()
+        proc = ctx.Process(target=_band_worker, args=(child,), daemon=True)
+        try:
+            proc.start()
+        except BaseException:
+            parent.close()
+            raise
+        finally:
+            child.close()
+        _BAND_WORKERS.append((proc, parent))
+    return [conn for _, conn in _BAND_WORKERS[:count]]
+
+
+def close_pool():
+    for _, conn in _BAND_WORKERS:
+        conn.close()
+    deadline = time.monotonic() + 0.5
+    for proc, _ in _BAND_WORKERS:
+        proc.join(max(0, deadline - time.monotonic()))
+        if proc.is_alive():
+            proc.kill()
+            proc.join()
+        proc.close()
+    _BAND_WORKERS.clear()
+
+
 def _banded(im: Image.Image, kind: str, arg, margin: int) -> Image.Image:
     """Filtert das Bild in Streifen auf allen Kernen. Pillow rechnet Filter auf einem Kern
     und hält dabei die Python-Sperre, deshalb echte Prozesse statt Threads."""
-    global _POOL
     flt = ImageFilter.MedianFilter(arg) if kind == "median" else ImageFilter.GaussianBlur(arg)
     w, h = im.size
     cost = w * h * (arg * arg if kind == "median" else 4)
     bands = min(CORES, h // max(64, 4 * margin + 1))
     if not POOL_ENABLED or bands < 2 or cost < 60_000_000:
         return im.filter(flt)
-    if _POOL is None:
-        import multiprocessing
-        _POOL = multiprocessing.get_context("spawn").Pool(CORES, initializer=_pool_guard)
     edges = [round(h * i / bands) for i in range(bands + 1)]
-    jobs = []
-    for i in range(bands):
-        y0, y1 = edges[i], edges[i + 1]
-        a, b = max(0, y0 - margin), min(h, y1 + margin)
-        part = im.crop((0, a, w, b))
-        jobs.append((part.mode, part.size, part.tobytes(), kind, arg, y0 - a, y1 - y0))
-    out = Image.new(im.mode, im.size)
-    for i, data in enumerate(_POOL.map(_band_job, jobs, chunksize=1)):
-        out.paste(Image.frombytes(im.mode, (w, edges[i + 1] - edges[i]), data), (0, edges[i]))
-    return out
-
-
-def warm_pool():
-    """Startet die Hilfsprozesse im Voraus, damit der erste große Filter nicht warten muss."""
-    global _POOL
-    if POOL_ENABLED and _POOL is None:
-        import multiprocessing
-        _POOL = multiprocessing.get_context("spawn").Pool(CORES, initializer=_pool_guard)
+    try:
+        conns = _band_connections(bands)
+        for i, conn in enumerate(conns):
+            y0, y1 = edges[i], edges[i + 1]
+            a, b = max(0, y0 - margin), min(h, y1 + margin)
+            part = im.crop((0, a, w, b))
+            conn.send((part.mode, part.size, part.tobytes(), kind, arg, y0 - a, y1 - y0))
+        out = Image.new(im.mode, im.size)
+        for i, conn in enumerate(conns):
+            data = conn.recv()
+            if isinstance(data, str):
+                raise RuntimeError(data)
+            out.paste(Image.frombytes(im.mode, (w, edges[i + 1] - edges[i]), data), (0, edges[i]))
+        return out
+    except BaseException:
+        close_pool()  # keine verspätete Antwort beim nächsten Auftrag übernehmen
+        raise
 
 
 def preprocess(src: Image.Image, p: dict, bg_mask: Image.Image | None = None) -> Image.Image:

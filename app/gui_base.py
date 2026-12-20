@@ -84,11 +84,18 @@ class TraceClient(QObject):
         self.busy = False
 
     def _kill(self):
-        try:
-            self._proc.kill()
+        self._timer.stop()
+        if self._conn.closed:
+            return
+        # Im Leerlauf löst EOF im Worker den regulären Abbau der Hilfsprozesse aus.
+        # Einen laufenden Trace müssen wir beim nächsten Reglerwert sofort abbrechen.
+        self._conn.close()
+        if not self.busy:
             self._proc.join(1)
-        finally:
-            self._conn.close()
+        if self._proc.is_alive():
+            self._proc.kill()
+        self._proc.join()
+        self.busy = False
 
     def request(self, job_id: int, path: str, params: dict, want_prepared: bool, ops: tuple,
                 draft: bool = False, stamp=None):
@@ -123,5 +130,4 @@ class TraceClient(QObject):
             self.failed.emit("Der Trace-Prozess wurde unerwartet beendet.")
 
     def shutdown(self):
-        self._timer.stop()
         self._kill()

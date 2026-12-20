@@ -144,19 +144,36 @@ class TabsMixin:
                 f"Die Quelldatei „{os.path.basename(doc['path'])}“ liegt nicht mehr an ihrem Platz. Die App "
                 "arbeitet mit ihrer eigenen Kopie des Bildes weiter – bitte als Projekt speichern (⇧⌘S).", 0)
 
+    def _open_doc_index(self, path: str) -> int | None:
+        """Für gespeicherte Dokumente zählt der Projektpfad, auch bei älteren „Unbenannt“-Projekten."""
+        want = os.path.realpath(path)
+        for n, doc in enumerate(self.docs):
+            current = n == self.doc_index and not doc.get("unloaded")
+            have = self.project_path if current else doc.get("project_path")
+            if not have:
+                imported = self.imported if current else doc.get("imported")
+                have = self.path if current else doc.get("path")
+                if imported and os.path.isabs(imported["name"]):
+                    have = imported["name"]
+            if not have:
+                continue
+            if os.path.realpath(have) == want:
+                return n
+            try:  # z. B. unterschiedliche Großschreibung auf demselben macOS-Volume
+                if os.path.samefile(have, want):
+                    return n
+            except OSError:
+                pass  # neuer Speicherort oder inzwischen verschobene Quelle
+        return None
+
     def show_open_doc(self, path: str) -> bool:
         """Wechselt zum Tab, in dem diese Datei schon offen ist. Liefert, ob es einen gab."""
-        want = os.path.abspath(path)
-        for n, doc in enumerate(self.docs):
-            current = n == self.doc_index
-            have = (self.project_path or self.path) if current else (doc.get("project_path") or doc.get("path"))
-            untitled = self.untitled if current else doc.get("untitled")
-            if have and not untitled and os.path.abspath(have) == want:
-                if not current:
-                    self.switch_doc(n)
-                self.statusBar().showMessage("Diese Datei ist bereits geöffnet.", 4000)
-                return True
-        return False
+        index = self._open_doc_index(path)
+        if index is None:
+            return False
+        self.switch_doc(index)
+        self.statusBar().showMessage("Diese Datei ist bereits geöffnet.", 4000)
+        return True
 
     def switch_doc(self, index: int):
         if index == self.doc_index or not (0 <= index < len(self.docs)):

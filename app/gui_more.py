@@ -141,6 +141,10 @@ class OffsetDialog(QDialog):
 
 # ------------------------------------------------------------------ Versionen
 
+def _version_name(version: dict) -> str:
+    return version.get("name") or "Unbenannte Version"
+
+
 class VersionsDialog(QDialog):
     def __init__(self, win):
         super().__init__(win)
@@ -176,7 +180,8 @@ class VersionsDialog(QDialog):
     def fill(self):
         self.list.clear()
         for v in reversed(self.win.versions):
-            self.list.addItem(QListWidgetItem(f"{v['name']}   ·   {v['time']}"))
+            when = v.get("time") or "Zeit unbekannt"
+            self.list.addItem(QListWidgetItem(f"{_version_name(v)}   ·   {when}"))
         self.sync()
 
     def sync(self):
@@ -761,12 +766,12 @@ class MoreMixin:
                 engine.check_ops_apply(self.source, v["state"].get("ops", []))
             snap = self._snap_from(v["state"])
         except Exception as exc:
-            QMessageBox.warning(self, "SVG Tracer", f"Die Version „{v.get('name', '')}“ ist beschädigt und wurde nicht "
+            QMessageBox.warning(self, "SVG Tracer", f"Die Version „{_version_name(v)}“ ist beschädigt und wurde nicht "
                                                 f"wiederhergestellt. Das Dokument ist unverändert.\n\n{exc}")
             return False
         self._restore(snap)
         self.commit()
-        self.statusBar().showMessage(f"Version „{v['name']}“ wiederhergestellt. ⌘Z nimmt das zurück.", 7000)
+        self.statusBar().showMessage(f"Version „{_version_name(v)}“ wiederhergestellt. ⌘Z nimmt das zurück.", 7000)
         return True
 
     def show_versions(self):

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox  # noqa: E402
 
 import engine  # noqa: E402
 import gui  # noqa: E402
+import gui_more  # noqa: E402
 import worker  # noqa: E402
 
 RED, BLUE, GREEN = "#C81E1E", "#1E3CC8", "#1EA03C"
@@ -219,6 +220,38 @@ class Documents(unittest.TestCase):
         square(path, GREEN)
         self.open(path)
         self.assertTrue(close_to(self.colour(), GREEN), self.colour())
+
+    def test_saved_blank_project_has_only_one_tab(self):
+        win = self.win
+        win.create_blank(40, 40)
+        self.idle()
+        target = os.path.join(self.dir, "zeichnung.svgtrace")
+        QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (target, ""))
+        self.assertTrue(win.save_project())
+        win.save_version("Noch nicht gespeichert")
+        self.open(target)
+        self.assertEqual(len(win.docs), 1)
+        self.assertTrue(win.dirty)
+        self.open(self.image("rot.png", RED))
+        self.open(target)
+        self.assertEqual((len(win.docs), win.doc_index), (2, 0))
+        self.assertTrue(win.dirty)
+        self.assertEqual(win.versions[0]["name"], "Noch nicht gespeichert")
+
+    def test_legacy_untitled_project_cannot_be_overwritten_from_another_tab(self):
+        name = "alt.svgtrace"
+        self.backup(self.dir, name, {"image": "image.png", "untitled": "Unbenannt"}, self.png())
+        target = os.path.join(self.dir, name)
+        self.open(target)
+        self.open(target)
+        self.assertEqual(len(self.win.docs), 1)
+        self.open(self.image("blau.png", BLUE))
+        QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (target, ""))
+        self.assertFalse(self.win.save_project())
+        self.assertIsNone(self.win.project_path)
+        self.assertEqual(self.win.doc_index, 1)
+        with zipfile.ZipFile(target) as z:
+            self.assertEqual(z.read("image.png"), self.png())
 
     def test_tab_keeps_its_own_settings_and_history(self):
         self.open(self.image("rot.png", RED))
@@ -734,6 +767,25 @@ class Documents(unittest.TestCase):
         names = os.listdir(data)
         self.assertEqual(len([n for n in names if n.startswith("beschaedigt-")]), len(cases), names)
 
+    def test_versions_without_name_or_time_can_be_shown_and_restored(self):
+        win = self.win
+        state = win._snap_json(win.snapshot())
+        versions = [{"name": "Erste", "state": state}, {"time": "12:34", "state": state},
+                    {"state": state}]
+        self.backup(self.dir, "alt.svgtrace", {"image": "image.png", "versions": versions}, self.png())
+        self.open(os.path.join(self.dir, "alt.svgtrace"))
+        dialog = gui_more.VersionsDialog(win)
+        try:
+            labels = [dialog.list.item(i).text() for i in range(3)]
+            self.assertIn("Unbenannte Version", labels[0])
+            self.assertIn("Zeit unbekannt", labels[0])
+            self.assertIn("12:34", labels[1])
+            self.assertIn("Erste", labels[2])
+            self.assertTrue(win.restore_version(2))
+            self.assertEqual(self.warnings, [])
+        finally:
+            dialog.close()
+
     def test_broken_saved_version_never_reaches_the_document(self):
         """Der gemeldete Ablauf: beschädigte Version öffnen, wiederherstellen, speichern, wieder öffnen."""
         win = self.win
@@ -788,8 +840,11 @@ class Documents(unittest.TestCase):
         win.ops = []
         self.assertTrue(win.save_project())
         self.warnings.clear()
-        win.open_path(target)
-        self.idle(win)
+        stamp = win.load_stamp
+        self.assertTrue(win.close_image())
+        self.open(target)
+        self.assertGreater(win.load_stamp, stamp)
+        self.assertEqual(win.project_path, target)
         self.assertEqual(self.warnings, [])
         self.assertEqual(len(win.versions), 1)
 

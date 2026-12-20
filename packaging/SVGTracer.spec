@@ -20,7 +20,7 @@ app = BUNDLE(
     name="SVG Tracer.app",
     icon=os.path.join(root, "build", "icon.icns"),
     bundle_identifier="local.svgtracer",
-    version="1.5.0",
+    version="1.5.1",
     info_plist={
         "CFBundleDisplayName": "SVG Tracer",
         "NSHighResolutionCapable": True,
